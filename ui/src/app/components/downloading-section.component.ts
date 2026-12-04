@@ -16,6 +16,8 @@ import {
   faClock,
   faDownload,
   faExternalLinkAlt,
+  faPause,
+  faPlay,
   faTrashAlt,
 } from '@fortawesome/free-solid-svg-icons';
 import { NgbProgressbar } from '@ng-bootstrap/ng-bootstrap';
@@ -64,13 +66,21 @@ export class DownloadingSectionComponent implements OnDestroy {
   readonly faDownload = faDownload;
   readonly faExternalLinkAlt = faExternalLinkAlt;
   readonly faTrashAlt = faTrashAlt;
+  readonly faPause = faPause;
+  readonly faPlay = faPlay;
+  pauseBusy = false;
 
   constructor() {
     this.downloads.queueChanged.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
       // Undefined until the view exists; the first render reads the list itself.
       this.masterCheckbox()?.selectionChanged();
     });
-    merge(this.downloads.queueChanged, this.downloads.updated, this.downloads.formatsChanged)
+    merge(
+      this.downloads.queueChanged,
+      this.downloads.updated,
+      this.downloads.formatsChanged,
+      this.downloads.queuePausedChanged,
+    )
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => {
         this.syncLiveCountdownTimer();
@@ -112,6 +122,16 @@ export class DownloadingSectionComponent implements OnDestroy {
     this.downloads
       .startByFilter('queue', (dl) => !!dl.checked)
       .subscribe((res) => this.report(res, 'Start download failed'));
+  }
+
+  toggleQueuePaused() {
+    this.pauseBusy = true;
+    // The server broadcasts 'queue_paused' to every client, which is what
+    // flips the button; the response only reports errors.
+    this.downloads.setQueuePaused(!this.downloads.queuePaused).subscribe((res) => {
+      this.pauseBusy = false;
+      this.report(res, 'Pause failed');
+    });
   }
 
   delDownload(id: string) {

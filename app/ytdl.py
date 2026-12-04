@@ -581,6 +581,10 @@ class DownloadQueueNotifier:
     async def cleared(self, id):
         raise NotImplementedError
 
+    async def queue_paused(self, paused):
+        # Optional: notifiers that don't care about the queue gate can skip it.
+        pass
+
 # What a stored DownloadInfo gets for a field it does not carry: records
 # written before the field existed, and the progress fields a compact record
 # leaves out. Adding a field to DownloadInfo means adding its default here.
@@ -1512,6 +1516,23 @@ class DownloadQueue:
         self._scheduled_probe_failures: dict[str, int] = {}
         self._live_monitor_task: Optional[asyncio.Task] = None
         self._live_monitor_wakeup = asyncio.Event()
+        # Queue-level pause: running downloads carry on, nothing new starts.
+        # Set while unpaused, so the start path only blocks when paused.
+        self.paused = False
+        self._unpaused = asyncio.Event()
+        self._unpaused.set()
+
+    async def set_paused(self, paused: bool):
+        if paused == self.paused:
+            return
+        self.paused = paused
+        if paused:
+            self._unpaused.clear()
+            log.info("Download queue paused: running downloads continue, new ones wait")
+        else:
+            self._unpaused.set()
+            log.info("Download queue resumed")
+        await self.notifier.queue_paused(paused)
 
     def cancel_add(self):
         self._add_generation += 1
@@ -1701,6 +1722,10 @@ class DownloadQueue:
             log.info(f"Download {download.info.title} was canceled, skipping start.")
             return
         async with self.semaphore:
+            # Gate after taking a slot, so a resume can't race a re-pause:
+            # whoever holds a slot re-checks the flag before starting.
+            while self.paused and not download.canceled:
+                await self._unpaused.wait()
             if download.canceled:
                 log.info(f"Download {download.info.title} was canceled, skipping start.")
                 return

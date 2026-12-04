@@ -8,6 +8,13 @@
   <div class="px-2 py-3 border-bottom">
     <button type="button" class="btn btn-link text-decoration-none px-0 me-4" [disabled]="selectedCount === 0" (click)="delSelectedDownloads()"><fa-icon [icon]="faTrashAlt" />&nbsp; Cancel selected</button>
     <button type="button" class="btn btn-link text-decoration-none px-0 me-4" [disabled]="selectedCount === 0" (click)="startSelectedDownloads()"><fa-icon [icon]="faDownload" />&nbsp; Download selected</button>
+    <button type="button" class="btn btn-link text-decoration-none px-0 me-4" [disabled]="pauseBusy" (click)="toggleQueuePaused()"
+      title="Running downloads finish; queued ones wait until the queue is resumed">
+      <fa-icon [icon]="downloads.queuePaused ? faPlay : faPause" />&nbsp; {{ downloads.queuePaused ? 'Resume queue' : 'Pause queue' }}
+    </button>
+    @if (downloads.queuePaused) {
+      <span class="badge bg-warning text-dark">Queue paused</span>
+    }
   </div>
   <div class="overflow-auto">
     <table class="table">

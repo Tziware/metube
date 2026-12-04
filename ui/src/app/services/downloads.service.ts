@@ -68,6 +68,9 @@ export class DownloadsService {
   configurationChanged = new Subject<Record<string, unknown>>();
   formatsChanged = new Subject<FormatCatalog>();
   updated = new Subject<void>();
+  // Queue-level pause: running downloads finish, queued ones don't start.
+  queuePaused = false;
+  queuePausedChanged = new Subject<boolean>();
 
   configuration: Record<string, unknown> = {};
   // The download options the server offers; null until it sends them.
@@ -148,6 +151,12 @@ export class DownloadsService {
       this.configuration = data;
       this.configurationChanged.next(data);
     });
+    this.socket.fromEvent('queue_paused')
+    .pipe(takeUntilDestroyed())
+    .subscribe((strdata: string) => {
+      this.queuePaused = JSON.parse(strdata) === true;
+      this.queuePausedChanged.next(this.queuePaused);
+    });
     this.socket.fromEvent('custom_dirs')
     .pipe(takeUntilDestroyed())
     .subscribe((strdata: string) => {
@@ -227,6 +236,12 @@ export class DownloadsService {
 
   public startById(ids: string[]) {
     return this.http.post<Status>('start', {ids: ids}).pipe(
+      catchError(this.handleHTTPError)
+    );
+  }
+
+  public setQueuePaused(paused: boolean) {
+    return this.http.post<Status>('pause', { paused }).pipe(
       catchError(this.handleHTTPError)
     );
   }

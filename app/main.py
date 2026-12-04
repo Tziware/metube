@@ -780,6 +780,9 @@ class Notifier(DownloadQueueNotifier):
         log.info(f"Notifier: Download cleared - {id}")
         await sio.emit('cleared', serializer.encode(id))
 
+    async def queue_paused(self, paused):
+        await sio.emit('queue_paused', serializer.encode(paused))
+
 dqueue = DownloadQueue(config, Notifier())
 
 
@@ -1289,6 +1292,16 @@ async def start(request):
     return web.Response(text=serializer.encode(status))
 
 
+@routes.post(config.URL_PREFIX + 'pause')
+async def pause(request):
+    post = await _read_json_request(request)
+    paused = post.get('paused')
+    if not isinstance(paused, bool):
+        raise web.HTTPBadRequest(reason="'paused' must be a boolean")
+    await dqueue.set_paused(paused)
+    return web.Response(text=serializer.encode({'status': 'ok'}))
+
+
 COOKIES_PATH = os.path.join(config.STATE_DIR, 'cookies.txt')
 
 
@@ -1433,6 +1446,7 @@ async def connect(sid, environ):
     # reason. 'all' goes out first: the UI populates its state from it before
     # the finer-grained events that may follow.
     await sio.emit('all', serializer.encode(dqueue.get()), to=sid)
+    await sio.emit('queue_paused', serializer.encode(dqueue.paused), to=sid)
     await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in submgr.list_all()]), to=sid)
     await sio.emit('formats', serializer.encode(format_catalog.public_catalog()), to=sid)
     await sio.emit('configuration', serializer.encode(config.frontend_safe()), to=sid)

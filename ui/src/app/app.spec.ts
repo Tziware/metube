@@ -94,6 +94,8 @@ class DownloadsServiceStub {
   formatsChanged = new Subject<FormatCatalog>();
   ytdlOptionsChanged = new Subject<Record<string, unknown>>();
   updated = new Subject<void>();
+  queuePaused = false;
+  queuePausedChanged = new Subject<boolean>();
   retryCalls: string[] = [];
 
   getCookieStatus() {
@@ -132,6 +134,10 @@ class DownloadsServiceStub {
 
   startByFilter() {
     return of({});
+  }
+
+  setQueuePaused() {
+    return of({ status: 'ok' as const });
   }
 
   uploadCookies() {
