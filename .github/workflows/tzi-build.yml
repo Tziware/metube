@@ -1,9 +1,14 @@
-# Fork-only: keep up with upstream and publish ghcr.io/<owner>/metube:latest.
-#  - push to master        -> build
-#  - daily / manual run    -> merge upstream; build only if something new arrived
-# If the merge conflicts (or upstream changed a workflow file, which the
-# built-in token may not push), the run fails and GitHub emails you: use the
-# "Sync fork" button on the repo page, which pushes and triggers a build.
+# Fork-only: follow upstream and publish ghcr.io/<owner>/metube:latest.
+#
+#  push to master  -> build
+#  nightly / manual -> merge upstream, build if anything changed
+#
+# When the merge can't be done unattended (conflict with this fork's changes,
+# or upstream touched a workflow file, which the built-in token can't push),
+# the fork keeps its current code but still takes the newest yt-dlp, so
+# downloads keep working. An issue titled "Upstream sync blocked" is opened
+# once and closed automatically by the next clean merge. That issue is the
+# only thing that ever needs a person.
 name: tzi-build
 
 on:
@@ -17,45 +22,100 @@ concurrency:
   group: tzi-build
   cancel-in-progress: false
 
+env:
+  BLOCKED_TITLE: Upstream sync blocked
+
 jobs:
   sync:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     outputs:
-      changed: ${{ steps.merge.outputs.changed }}
+      changed: ${{ steps.sync.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: master
           fetch-depth: 0
-      - id: merge
+      - uses: astral-sh/setup-uv@v7
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -u
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/alexta69/metube.git
           git fetch --no-tags upstream master
+
+          open_issue() {
+            existing=$(gh issue list --state open --search "in:title \"$BLOCKED_TITLE\"" --json number --jq '.[0].number // empty' || true)
+            if [ -z "$existing" ]; then
+              gh issue create --title "$BLOCKED_TITLE" --body "$1
+
+          Downloads keep working meanwhile: the nightly run still updates yt-dlp. To catch up with upstream, resolve the merge (or press **Sync fork** on the repo page for a workflow-file change) and push to master. This issue closes itself after the next clean sync.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                || echo "::warning::Couldn't open an issue (are Issues enabled on the fork?)"
+            fi
+          }
+          close_issue() {
+            for n in $(gh issue list --state open --search "in:title \"$BLOCKED_TITLE\"" --json number --jq '.[].number' 2>/dev/null || true); do
+              gh issue close "$n" --comment "Upstream merged cleanly again." || true
+            done
+          }
+
           if git merge-base --is-ancestor upstream/master HEAD; then
             echo "Already up to date with upstream"
+            close_issue
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge --no-edit upstream/master
-          git push origin HEAD:master
-          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+          reason=""
+          if git merge --no-edit upstream/master; then
+            if git push origin HEAD:master; then
+              close_issue
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            reason="The merge was clean but couldn't be pushed. Upstream most likely changed a workflow file, which the built-in token isn't allowed to push."
+            git reset --hard origin/master
+          else
+            reason="Merging upstream conflicts with this fork's changes in: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git merge --abort
+          fi
+
+          echo "::warning::$reason"
+          open_issue "$reason"
+
+          # Fallback: keep this fork's code, take the newest yt-dlp anyway.
+          uv lock --upgrade-package yt-dlp
+          if git diff --quiet uv.lock; then
+            echo "yt-dlp already current"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git add uv.lock
+            git commit -m "upgrade yt-dlp (upstream sync blocked)"
+            git push origin HEAD:master
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     needs: sync
     if: >-
       always() &&
-      (github.event_name == 'push' || needs.sync.outputs.changed == 'true')
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch' ||
+       needs.sync.outputs.changed == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: master
       - id: meta

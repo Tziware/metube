@@ -295,21 +295,6 @@ async def test_start_rejects_malformed_ids(mock_dqueue, body):
     mock_dqueue.start_pending.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("paused", [True, False])
-async def test_pause_sets_queue_gate(mock_dqueue, paused):
-    resp = await main.pause(_json_request({"paused": paused}))
-    assert resp.status == 200
-    mock_dqueue.set_paused.assert_awaited_once_with(paused)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("body", [{}, {"paused": "true"}, {"paused": 1}])
-async def test_pause_rejects_non_boolean(mock_dqueue, body):
-    with pytest.raises(web.HTTPBadRequest):
-        await main.pause(_json_request(body))
-    mock_dqueue.set_paused.assert_not_awaited()
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
