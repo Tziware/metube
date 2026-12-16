@@ -12,9 +12,6 @@
       title="Running downloads finish; queued ones wait until the queue is resumed">
       <fa-icon [icon]="downloads.queuePaused ? faPlay : faPause" />&nbsp; {{ downloads.queuePaused ? 'Resume queue' : 'Pause queue' }}
     </button>
-    @if (downloads.queuePaused) {
-      <span class="badge bg-warning text-dark">Queue paused</span>
-    }
   </div>
   <div class="overflow-auto">
     <table class="table">
