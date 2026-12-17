@@ -3,7 +3,6 @@ import shutil
 import yt_dlp
 import collections
 import collections.abc
-import contextlib
 import copy
 from collections import OrderedDict
 import time
@@ -12,6 +11,7 @@ import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import logging
+import math
 import re
 import signal
 import sys
@@ -29,8 +29,8 @@ from music_metadata import MusicMetadataPreProcessor
 from datetime import datetime
 from state_store import AtomicJsonStore, from_json_compatible, read_legacy_shelf, to_json_compatible
 from subscriptions import (
-    _entry_id, _pot_provider_urls, annotate_feed_entry, extraction_guard, is_channel_extraction,
-    unexpected_ytdl_error,
+    _entry_id, _pot_provider_urls, annotate_feed_entry, closing_ydl, extraction_guard,
+    is_channel_extraction, unexpected_ytdl_error,
 )
 from url_guard import validate_url, install_socket_guard, download_proxies
 from urllib.parse import urlsplit
@@ -354,27 +354,6 @@ def _is_state_path(real_state_dir: str | None, real_roots, real_target: str) -> 
     )
 
 
-@contextlib.contextmanager
-def _closing_ydl(ydl):
-    """Use *ydl*, then close it to release its HTTP connections.
-
-    A YoutubeDL keeps its connection pool open until close(). In the
-    long-lived main process, one left to the garbage collector kept its
-    sockets in CLOSE_WAIT, two per add, until the process ran out of file
-    descriptors and every request failed (#1144).
-
-    close() also writes the cookie jar back to ``cookiefile``. The main
-    process has never done that, and should not start: it would rewrite the
-    shared cookies file in place on every add, from concurrent extractions,
-    and could put a stale jar over cookies just uploaded. So it is skipped.
-    """
-    try:
-        yield ydl
-    finally:
-        ydl.params.pop('cookiefile', None)
-        ydl.close()
-
-
 class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
     """A ``YoutubeDL`` that refuses to emit any output path outside the allowed roots.
 
@@ -399,6 +378,7 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
     def __init__(self, params=None, *, allowed_roots=(), state_dir=None, **kwargs):
         self._allowed_roots = [os.path.realpath(r) for r in allowed_roots if r]
         self._state_dir = os.path.realpath(state_dir) if state_dir else None
+        self._reused_file = None
         super().__init__(params=params, **kwargs)
 
     def prepare_filename(self, *args, **kwargs):
@@ -420,6 +400,20 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
                     f"Refusing to write into MeTube's state directory: {filename}"
                 )
         return filename
+
+    # yt-dlp takes a finished file with the name it is about to download as its
+    # own source, and deletes that source once it has converted it. Downloading
+    # a video's audio could so delete the video, saved earlier by a download of
+    # its own. Such a file is kept. One in a separate TEMP_DIR is a leftover of
+    # this download, and still goes.
+    def post_process(self, filename, info, files_to_move=None):
+        in_place = os.path.dirname(os.path.abspath(filename)) == info.get('__finaldir')
+        self._reused_file = filename if in_place and not info.get('__real_download') else None
+        return super().post_process(filename, info, files_to_move)
+
+    def _delete_downloaded_files(self, *files_to_delete, **kwargs):
+        super()._delete_downloaded_files(
+            *(f for f in files_to_delete if f != self._reused_file), **kwargs)
 
 
 # Regex matching yt-dlp output-template field references, e.g. ``%(title)s``
@@ -544,9 +538,11 @@ def _convert_srt_to_txt_file(subtitle_path: str):
                     continue
             if has_timing:
                 seen_cue = True
-            if re.fullmatch(r"\d+", lines[0]):
-                lines = lines[1:]
-            if lines and "-->" in lines[0]:
+            timing_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
+            if timing_index is not None:
+                lines = lines[timing_index + 1:]
+            elif re.fullmatch(r"\d+", lines[0]):
+                # A cue number cut off from its timing line by a blank line.
                 lines = lines[1:]
 
             text_lines = []
@@ -617,8 +613,38 @@ _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
     "speed": None,
     "eta": None,
     "size": None,
+    "duration": None,
     "error": None,
 }
+
+
+# Download types whose result is a media file with a running time. A thumbnail
+# or caption file has none, even though the video it came from does.
+_TIMED_DOWNLOAD_TYPES = ("video", "audio")
+
+
+def _media_duration(value: Any) -> Optional[float]:
+    """yt-dlp's ``duration`` in seconds, or None when it is missing or not a
+    usable number (bools, strings, NaN, infinity, negatives)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
+def _clipped_duration(duration: Optional[float], clip_start, clip_end) -> Optional[float]:
+    """The running time of the file a download produces: the whole media, or
+    only the section clip_start/clip_end cut out of it."""
+    if clip_start is None and clip_end is None:
+        return duration
+    start = max(float(clip_start or 0.0), 0.0)
+    end = float(clip_end) if clip_end is not None else None
+    if duration is not None:
+        end = duration if end is None else min(end, duration)
+    if end is None or end < start:
+        return None
+    return end - start
 
 
 class DownloadInfo:
@@ -687,6 +713,24 @@ class DownloadInfo:
         self.live_status = live_status
         self.live_release_timestamp = live_release_timestamp
         self.subtitle_files = []
+        self.duration = None
+        self.set_duration(entry.get("duration") if isinstance(entry, dict) else None)
+
+    def set_duration(self, source_duration) -> None:
+        """Record how long the downloaded file runs, given the source media's
+        ``duration`` as yt-dlp reports it. A missing or unusable value keeps
+        the one already known, so a later report without a duration does not
+        blank what extraction found."""
+        if getattr(self, "download_type", None) not in _TIMED_DOWNLOAD_TYPES:
+            self.duration = None
+            return
+        duration = _clipped_duration(
+            _media_duration(source_duration),
+            getattr(self, "clip_start", None),
+            getattr(self, "clip_end", None),
+        )
+        if duration is not None:
+            self.duration = duration
 
     # Fields that are useful server-side but must not be broadcast to browser
     # clients: ``entry`` is the full yt-dlp info-dict (potentially large and
@@ -787,6 +831,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "msg",
     "filename",
     "size",
+    "duration",
     "chapter_files",
 )
 
@@ -959,7 +1004,10 @@ class Download:
                     filename = os.path.join(finaldir, os.path.basename(filepath))
                 else:
                     filename = filepath
-                self.status_queue.put({'status': 'finished', 'filename': filename})
+                finished = {'status': 'finished', 'filename': filename}
+                if d['info_dict'].get('duration') is not None:
+                    finished['duration'] = d['info_dict']['duration']
+                self.status_queue.put(finished)
                 # For captions-only downloads, yt-dlp may still report a media-like
                 # filepath in MoveFiles. Capture subtitle outputs explicitly so the
                 # UI can link to real caption files.
@@ -1248,6 +1296,10 @@ class Download:
                 log.info(f"Download {self.info.title} is canceled; stopping status updates.")
                 return
             self.tmpfilename = status.get('tmpfilename')
+            if 'duration' in status:
+                # Entries from a flat playlist or channel extraction often carry
+                # no duration; the full info_dict yt-dlp downloaded from does.
+                self.info.set_duration(status['duration'])
             if 'filename' in status:
                 fileName = status.get('filename')
                 rel_name = os.path.relpath(fileName, self.download_dir)
@@ -1835,7 +1887,7 @@ class DownloadQueue:
         # Extraction runs in the main process, outside the download subprocess's
         # socket guard, and follows redirects: guard this thread while it runs.
         with extraction_guard(self.config, user_opts), \
-                _closing_ydl(yt_dlp.YoutubeDL(params=params)) as ydl:
+                closing_ydl(yt_dlp.YoutubeDL(params=params)) as ydl:
             return ydl.extract_info(url, download=False)
 
     def __temp_dir_for(self, dldirectory):
@@ -1986,7 +2038,7 @@ class DownloadQueue:
         # this is the main process, outside the download subprocess's socket
         # guard, fetching a thumbnail URL the feed chose and saving the response
         # where /download serves it — so it gets that guard, for this thread.
-        with extraction_guard(self.config, user_opts), _closing_ydl(_ConfinedYoutubeDL(
+        with extraction_guard(self.config, user_opts), closing_ydl(_ConfinedYoutubeDL(
             params=params, allowed_roots=(dldirectory, self.config.TEMP_DIR),
             state_dir=self.config.STATE_DIR,
         )) as ydl:
