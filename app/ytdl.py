@@ -33,6 +33,7 @@ from subscriptions import (
     is_channel_extraction, unexpected_ytdl_error,
 )
 from url_guard import validate_url, install_socket_guard, download_proxies
+import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
 from urllib.parse import urlsplit
 
 log = logging.getLogger('ytdl')
@@ -2062,7 +2063,8 @@ class DownloadQueue:
             return {'status': 'error', 'msg': "Invalid/empty data was given."}
 
         error = None
-        if "live_status" in entry and "release_timestamp" in entry and entry.get("live_status") == "is_upcoming":
+        # The start time isn't always known: yt-dlp then reports it as None.
+        if entry.get("live_status") == "is_upcoming" and entry.get("release_timestamp") is not None:
             # astimezone() makes this an aware datetime in the server's local
             # zone; a naive datetime's %z renders as an empty string.
             dt_ts = datetime.fromtimestamp(entry.get("release_timestamp")).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
